@@ -1,7 +1,7 @@
 local function EncounterDetailsExtension()
 	-- Define descriptive attributes of the custom extension that are displayed on the Tracker settings
 	local self = {}
-	self.version = "2.0"
+	self.version = "2.1"
 	self.name = "EncounterDetails"
 	self.author = "jwunderl"
 	self.description = "Track extra details on every encounter you've faced."
