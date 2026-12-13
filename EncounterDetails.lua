@@ -261,6 +261,18 @@ local function EncounterDetailsExtension()
 		return res
 	end
 
+	local function ensureIntegerColumns(tableKey, fields)
+		local existingFields = {}
+		for _, column in ipairs(reformatSqlReadResult(SQL.readcommand("PRAGMA table_info(" .. tableKey .. ")"))) do
+			existingFields[column.name] = true
+		end
+		for _, field in ipairs(fields) do
+			if not existingFields[field] then
+				SQL.writecommand("ALTER TABLE " .. tableKey .. " ADD COLUMN " .. field .. " INTEGER DEFAULT 0")
+			end
+		end
+	end
+
 	local function loadData()
 		local currGameHash = GameSettings.getRomHash()
 
@@ -288,7 +300,8 @@ local function EncounterDetailsExtension()
 			"playerid INTEGER,",
 			"trainerid INTEGER,",
 			"routeid INTEGER,",
-			"iswild INTEGER", -- BOOLEAN: 1 true, 0 false
+			"iswild INTEGER,", -- BOOLEAN: 1 true, 0 false
+			"partyslot INTEGER DEFAULT 0",
 			");"
 		})
 
@@ -345,6 +358,8 @@ local function EncounterDetailsExtension()
 			"subjectindex INTEGER",
 			"subjectpokemonid INTEGER",
 			"subjectlevel INTEGER DEFAULT 0",
+			"otherleftpartyslot INTEGER DEFAULT 0",
+			"otherrightpartyslot INTEGER DEFAULT 0",
 		}
 		for _, prefix in ipairs(BATTLE_STATE_PREFIXES) do
 			for _, field in ipairs({ "id", "hp", "level", "status", "confused" }) do
@@ -369,18 +384,12 @@ local function EncounterDetailsExtension()
 		SQL.writecommand(encounterBattleTableCreateCommand)
 		SQL.writecommand(encounterBattleIndexCommand)
 		SQL.writecommand(timelineTableCreateCommand)
-		local timelineFields = {}
-		for _, column in ipairs(reformatSqlReadResult(SQL.readcommand("PRAGMA table_info(" .. self.timelineTableKey .. ")"))) do
-			timelineFields[column.name] = true
-		end
-		local optionalFields = { "hitcount", "critcount", "itemid", "actorlevel", "subjectlevel" }
+		ensureIntegerColumns(self.encounterTableKey, { "partyslot" })
+		local optionalFields = {
+			"hitcount", "critcount", "itemid", "actorlevel", "subjectlevel", "otherleftpartyslot", "otherrightpartyslot",
+		}
 		for _, prefix in ipairs(BATTLE_STATE_PREFIXES) do table.insert(optionalFields, prefix .. "level") end
-		for _, field in ipairs(optionalFields) do
-			if not timelineFields[field] then
-				SQL.writecommand("ALTER TABLE " ..
-					self.timelineTableKey .. " ADD COLUMN " .. field .. " INTEGER DEFAULT 0")
-			end
-		end
+		ensureIntegerColumns(self.timelineTableKey, optionalFields)
 
 		TrackerAPI.saveExtensionSetting(self.name, "savedHash", GameSettings.getRomHash())
 	end
@@ -477,6 +486,13 @@ local function EncounterDetailsExtension()
 		local address = GameSettings.gBattleMons + battlerIndex * Program.Addresses.sizeofBattlePokemon
 		local level = Memory.readbyte(address + BATTLEMON_LEVEL_OFFSET)
 		return level >= 1 and level <= MAX_LEVEL and level or LEVEL_UNKNOWN
+	end
+
+	local function getOpponentPartySlot(battlerIndex, pokemonID)
+		local address = GameSettings.gBattlerPartyIndexes
+		if not address or address == 0 or pokemonID == 0 then return 0 end
+		local slot = Memory.readbyte(address + battlerIndex * 2) + 1
+		return slot <= 6 and slot or 0
 	end
 
 	local function getHPBarPixels(battlerIndex)
@@ -619,6 +635,8 @@ local function EncounterDetailsExtension()
 			otherrightstatus = Utils.inlineIf(Battle.numBattlers == 4, readMajorStatus(3), MAJOR_STATUS.UNKNOWN),
 			otherrightconfused = Utils.inlineIf(Battle.numBattlers == 4, readConfused(3), CONFUSION_UNKNOWN),
 		}
+		state.otherleftpartyslot = getOpponentPartySlot(1, state.otherleftid)
+		state.otherrightpartyslot = getOpponentPartySlot(3, state.otherrightid)
 		for battlerIndex, prefix in ipairs(BATTLE_STATE_PREFIXES) do
 			state[prefix .. "level"] = getActivePokemonLevel(battlerIndex - 1)
 			local stages = readStatStages(battlerIndex - 1)
@@ -642,6 +660,11 @@ local function EncounterDetailsExtension()
 			local levelKey = prefix .. "level"
 			local statusKey = prefix .. "status"
 			local confusedKey = prefix .. "confused"
+			local partySlotKey = prefix .. "partyslot"
+			-- The engine can select the next party slot before replacing the fainted battler.
+			if state[idKey] == previousState[idKey] and state[hpKey] == 0 and (previousState[partySlotKey] or 0) > 0 then
+				state[partySlotKey] = previousState[partySlotKey]
+			end
 			if state[hpKey] == HP_UNKNOWN and state[idKey] == previousState[idKey] then
 				state[hpKey] = previousState[hpKey]
 			end
@@ -674,6 +697,7 @@ local function EncounterDetailsExtension()
 		for _, prefix in ipairs(BATTLE_STATE_PREFIXES) do
 			if first[prefix .. "id"] ~= second[prefix .. "id"]
 				or first[prefix .. "hp"] ~= second[prefix .. "hp"]
+				or first[prefix .. "partyslot"] ~= second[prefix .. "partyslot"]
 				or first[prefix .. "level"] ~= second[prefix .. "level"]
 				or first[prefix .. "status"] ~= second[prefix .. "status"]
 				or first[prefix .. "confused"] ~= second[prefix .. "confused"] then
@@ -711,7 +735,7 @@ local function EncounterDetailsExtension()
 			"eventreason",
 			"subjectindex",
 			"subjectpokemonid",
-			"actorlevel", "subjectlevel",
+			"actorlevel", "subjectlevel", "otherleftpartyslot", "otherrightpartyslot",
 		}
 		local values = {
 			current.id, action.sequence, action.turn, action.actionindex, action.actorindex,
@@ -721,6 +745,7 @@ local function EncounterDetailsExtension()
 			action.eventkind or 0, action.eventreason or 0, action.subjectindex or action.actorindex,
 			action.subjectpokemonid or action.actorpokemonid,
 			action.actorlevel or LEVEL_UNKNOWN, action.subjectlevel or action.actorlevel or LEVEL_UNKNOWN,
+			state.otherleftpartyslot, state.otherrightpartyslot,
 		}
 		for _, prefix in ipairs(BATTLE_STATE_PREFIXES) do
 			for _, field in ipairs({ "id", "hp", "level", "status", "confused" }) do
@@ -1172,13 +1197,13 @@ local function EncounterDetailsExtension()
 		return false
 	end
 
-	local function trackEncounter(pokemon, isWild)
+	local function trackEncounter(pokemon, isWild, partySlot)
 		local playerMon = Tracker.getPokemon(Battle.Combatants.LeftOwn, true);
 		local encounterTimestamp = os.time()
 		local trackEncounterCommand = listToSqlCmd({
 			"INSERT INTO",
 			self.encounterTableKey,
-			"(pokemonid, timestamp, level, playerlevel, playerid, routeid, trainerid, iswild) VALUES (",
+			"(pokemonid, timestamp, level, playerlevel, playerid, routeid, trainerid, iswild, partyslot) VALUES (",
 			pokemon.pokemonID, ",",
 			encounterTimestamp, ",",
 			pokemon.level, ",",
@@ -1186,7 +1211,7 @@ local function EncounterDetailsExtension()
 			playerMon.pokemonID, ",",
 			Program.GameData.mapId, ",",
 			Battle.opposingTrainerId, ",",
-			Utils.inlineIf(isWild, "1", "0"),
+			Utils.inlineIf(isWild, "1", "0"), ",", partySlot,
 			")"
 		})
 		SQL.opendatabase(self.dbKey)
@@ -1414,8 +1439,8 @@ local function EncounterDetailsExtension()
 				return PE_SCREEN.examiningEncounter ~= nil and PE_SCREEN.examiningBattleID ~= nil
 			end,
 			onClick = function()
-				BattleTimelineScreen.open(PE_SCREEN.examiningBattleID,
-					PE_SCREEN.examiningEncounter and PE_SCREEN.examiningEncounter["pokemonid"])
+				local encounter = PE_SCREEN.examiningEncounter
+				BattleTimelineScreen.open(PE_SCREEN.examiningBattleID, encounter.pokemonid, encounter.partyslot)
 			end
 		},
 		Back = Drawing.createUIElementBackButton(
@@ -1752,7 +1777,7 @@ local function EncounterDetailsExtension()
 	local TIMELINE_NUMBER_FIELDS = {
 		"battleid", "sequence", "turn", "actionindex", "actorindex", "actorpokemonid", "actiontype", "moveid", "itemid",
 		"iscritical", "hitcount", "critcount", "weather", "eventkind", "eventreason", "subjectindex", "subjectpokemonid",
-		"actorlevel", "subjectlevel",
+		"actorlevel", "subjectlevel", "otherleftpartyslot", "otherrightpartyslot",
 	}
 	for _, prefix in ipairs(BATTLE_STATE_PREFIXES) do
 		for _, field in ipairs({ "id", "hp", "level", "status", "confused" }) do
@@ -1977,21 +2002,30 @@ local function EncounterDetailsExtension()
 		end
 	end
 
-	local function findEncounterStart(entries, pokemonID)
+	local function findEncounterStart(entries, pokemonID, partySlot)
 		if not PokemonData.isValid(pokemonID) then return 1 end
+		local function matches(entry, prefix)
+			return entry[prefix .. "id"] == pokemonID
+				and (partySlot == 0 or entry[prefix .. "partyslot"] == partySlot)
+		end
 		local function isPresent(entry)
-			return entry.otherleftid == pokemonID or entry.otherrightid == pokemonID
+			return matches(entry, "otherleft") or matches(entry, "otherright")
 		end
 		for index, entry in ipairs(entries) do
 			if isPresent(entry) then
 				if entry.sequence == 0 then return index end
 				local startIndex = index
 				local isAction = entry.actiontype >= 0 or entry.eventkind == EVENT_KIND.BLOCKED
-				local fainted = (entry.otherleftid == pokemonID and entry.otherlefthp == 0)
-					or (entry.otherrightid == pokemonID and entry.otherrighthp == 0)
-				if not fainted and (not isAction or entry.actorindex % 2 ~= 1 or entry.actorpokemonid ~= pokemonID) then
+				local fainted = (matches(entry, "otherleft") and entry.otherlefthp == 0)
+					or (matches(entry, "otherright") and entry.otherrighthp == 0)
+				local isActor = entry.actorpokemonid == pokemonID and entry.actorindex % 2 == 1
+				if isActor and partySlot ~= 0 then
+					isActor = matches(entry, entry.actorindex == 1 and "otherleft" or "otherright")
+				end
+				if not fainted and (not isAction or not isActor) then
 					for nextIndex = index + 1, #entries do
 						local nextEntry = entries[nextIndex]
+						if partySlot ~= 0 and not isPresent(nextEntry) then break end
 						if nextEntry.actiontype >= 0 or nextEntry.eventkind == EVENT_KIND.BLOCKED then
 							startIndex = nextIndex
 							break
@@ -2001,7 +2035,8 @@ local function EncounterDetailsExtension()
 				end
 				if startIndex == index and entry.eventkind == EVENT_KIND.ARRIVAL then return index end
 				local turn = entries[startIndex].turn
-				while startIndex > 1 and entries[startIndex - 1].turn == turn do
+				local earliest = partySlot ~= 0 and entries[index].turn == turn and index or 1
+				while startIndex > earliest and entries[startIndex - 1].turn == turn do
 					startIndex = startIndex - 1
 				end
 				return startIndex
@@ -2010,14 +2045,14 @@ local function EncounterDetailsExtension()
 		return 1
 	end
 
-	function BattleTimelineScreen.open(battleID, pokemonID)
+	function BattleTimelineScreen.open(battleID, pokemonID, partySlot)
 		BT_SCREEN.entries = getBattleTimeline(battleID)
 		for _, entry in ipairs(BT_SCREEN.entries) do
 			for _, field in ipairs(TIMELINE_NUMBER_FIELDS) do
 				entry[field] = tonumber(entry[field]) or 0
 			end
 		end
-		BT_SCREEN.currentIndex = findEncounterStart(BT_SCREEN.entries, tonumber(pokemonID))
+		BT_SCREEN.currentIndex = findEncounterStart(BT_SCREEN.entries, tonumber(pokemonID), tonumber(partySlot) or 0)
 		BT_SCREEN.statePage, BT_SCREEN.statePageCount = 1, 1
 		Program.changeScreenView(BattleTimelineScreen)
 	end
@@ -3060,7 +3095,7 @@ local function EncounterDetailsExtension()
 			if mon.seenAlready and not enemyPokemonMarkedEncountered[slot] then
 				enemyPokemonMarkedEncountered[slot] = true
 				local toTrack = Tracker.getPokemon(slot, false)
-				trackEncounter(toTrack, Battle.isWildEncounter)
+				trackEncounter(toTrack, Battle.isWildEncounter, slot)
 				if Program.currentScreen == PreviousEncountersScreen then
 					rebuildPEScreen()
 				end
